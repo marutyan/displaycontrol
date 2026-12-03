@@ -69,6 +69,8 @@ final class BrightnessModel {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var scheduledRefresh: Task<Void, Never>?
+    /// 起動時に接続済みの画面を、新たに接続された画面と区別する。
+    @ObservationIgnored private var hasScanned = false
 
     init(
         hardware: any BrightnessHardware,
@@ -85,7 +87,7 @@ final class BrightnessModel {
 
     // MARK: - 読み取り
 
-    /// 画面を再走査する。読み取りのみで書き込みは行わない。
+    /// 画面を再走査し、初回以降に検出した外部画面を内蔵画面の輝度にそろえる。
     func refresh() async {
         await requestRefresh().value
     }
@@ -144,6 +146,14 @@ final class BrightnessModel {
         let present = Set(displays.map(\.identity))
         pending = pending.filter { present.contains($0.key) }
         writeFailures = writeFailures.filter { present.contains($0.key) }
+        if hasScanned, let builtIn = displays.first(where: \.isBuiltIn) {
+            for display in displays where !display.isBuiltIn && current[display.identity] == nil {
+                if display.brightness != builtIn.brightness {
+                    setLevel(builtIn.brightness, for: display.identity)
+                }
+            }
+        }
+        hasScanned = true
         updateActive()
         notice = displays.isEmpty ? "No controllable displays found." : nil
     }
@@ -261,7 +271,7 @@ final class BrightnessModel {
             }
         }
         workers[identity] = nil
-        // 最新の意図が失敗したときは実機の値を読み直して表示を正す（読み取りのみ）。
+        // 最新の意図が失敗したときは実機の値を読み直して表示を正す。
         if needsReread, writeFailures[identity] != nil {
             requestRefresh()
         }

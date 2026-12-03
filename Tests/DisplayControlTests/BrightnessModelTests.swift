@@ -137,6 +137,48 @@ struct BrightnessModelTests {
         #expect(await hw.writes.isEmpty)
     }
 
+    @Test("再接続した外部画面だけを、その時点の内蔵画面の輝度に一度そろえる")
+    func reconnectMatchesCurrentBuiltInBrightness() async {
+        let hw = FakeHardware(threeDisplays)
+        let model = BrightnessModel(hardware: hw, activeDisplay: { _ in 3 })
+        await model.refresh()
+
+        let builtIn = threeDisplays[1].withBrightness(0.72)
+        let left = threeDisplays[2]
+        let right = snapshot("right", x: 3000, main: true, brightness: 0.6, id: 3)
+        await hw.setDisplays([builtIn, left])
+        await model.refresh()
+        await hw.setDisplays([right, builtIn, left])
+        await model.refresh()
+        await model.waitUntilIdle()
+
+        #expect(model.activeIdentity == "right")
+        #expect(model.active?.brightness == 0.72)
+        #expect(await hw.writtenLevels("right") == [0.72])
+        #expect(await hw.writtenLevels("left").isEmpty)
+        #expect(await hw.writtenLevels("builtin").isEmpty)
+
+        await hw.setDisplays([right, builtIn, left])
+        await model.refresh()
+        await model.waitUntilIdle()
+        #expect(model.active?.brightness == 0.6)
+        #expect(await hw.writes.count == 1)
+    }
+
+    @Test("内蔵画面の輝度が取得できなければ、外部画面の接続時に書き込まない")
+    func connectionWithoutBuiltInIsReadOnly() async {
+        let hw = FakeHardware([threeDisplays[2]])
+        let model = BrightnessModel(hardware: hw)
+        await model.refresh()
+
+        await hw.setDisplays([threeDisplays[0], threeDisplays[2]])
+        await model.refresh()
+        await model.waitUntilIdle()
+
+        #expect(model.displays.count == 2)
+        #expect(await hw.writes.isEmpty)
+    }
+
     @Test("Shift 付きの段階変化は、キーを押した時点の前面ウインドウがある画面だけを変える")
     func stepActiveChangesOnlyFrontmostWindowDisplay() async {
         var displays = threeDisplays
