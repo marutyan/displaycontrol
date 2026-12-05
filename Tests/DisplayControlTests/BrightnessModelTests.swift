@@ -480,4 +480,39 @@ struct BrightnessModelTests {
         #expect(DDC.remainingCommandWaitNanoseconds(since: 1_000_000_000, now: 1_100_000_000) == 0)
         #expect(DDC.remainingCommandWaitNanoseconds(since: 1_000_000_000, now: 999_000_000) == 50_000_000)
     }
+
+    /// 実測したDellの対応（輝度0＝0.312、最大＝0.938）で、共通の値が輝度と表示の倍率へ正しく分かれることを確かめる。
+    @Test("Dellの共通の値は、範囲内は輝度、下は表示の倍率、上は最大になる")
+    func dellCurveSplitsLevelIntoHardwareAndDim() {
+        let curve = BrightnessCurve.forExternal(named: "DELL S2725QC")
+        func close(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-9 }
+
+        // 範囲の中ほど: (0.625 - 0.312) / 0.626 = 0.5
+        let middle = curve.output(for: 0.625)
+        #expect(close(middle.hardware, 0.5) && middle.dim == 1)
+        // 範囲の下端と上端。
+        #expect(curve.output(for: 0.312) == (0, 1))
+        #expect(curve.output(for: 0.938) == (1, 1))
+        // 上端より明るい値は最大のまま。
+        #expect(curve.output(for: 1.0) == (1, 1))
+        // 下端より暗い値は輝度0で表示を暗くする: 0.156 / 0.312 = 0.5、0は真っ暗。
+        let dimmed = curve.output(for: 0.156)
+        #expect(dimmed.hardware == 0 && close(dimmed.dim, 0.5))
+        #expect(curve.output(for: 0) == (0, 0))
+
+        // 逆向きの変換で元の値に戻る。
+        #expect(close(curve.level(hardware: 0.5, dim: 1), 0.625))
+        #expect(close(curve.level(hardware: 0, dim: 0.5), 0.156))
+        #expect(close(curve.level(hardware: 0, dim: 1), 0.312))
+        #expect(close(curve.level(hardware: 1, dim: 1), 0.938))
+    }
+
+    /// 実測していない画面は、これまでどおり画面の値をそのまま使う。
+    @Test("実測していない画面は値をそのまま輝度にする")
+    func unmeasuredCurveIsPassThrough() {
+        let curve = BrightnessCurve.forExternal(named: "Other Monitor")
+        #expect(curve.output(for: 0) == (0, 1))
+        #expect(curve.output(for: 0.4) == (0.4, 1))
+        #expect(curve.level(hardware: 0.4, dim: 1) == 0.4)
+    }
 }

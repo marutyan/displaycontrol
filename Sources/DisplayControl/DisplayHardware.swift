@@ -89,6 +89,14 @@ actor DisplayHardware {
         let service: ServiceHandle
         let edid: EDIDInfo
         let maximum: UInt16
+        let curve: BrightnessCurve
+    }
+
+    // 表示の対応表（ガンマ）の3色分。暗くする前の値を保存し、倍率を掛けて書き戻すのに使う。
+    private struct GammaTable: Sendable {
+        let red: [CGGammaValue]
+        let green: [CGGammaValue]
+        let blue: [CGGammaValue]
     }
 
     // 走査時にCoreGraphicsから取得した画面1台分の属性と配置。
@@ -119,6 +127,10 @@ actor DisplayHardware {
         private var lastBrightness: Double?
         // 同じ外部画面へのDDCコマンド（読み取り・書き込み共通）の最終完了時刻（uptimeNanoseconds）。
         private var lastTransaction: UInt64 = 0
+        // 外部画面の表示に掛けている明るさの倍率（1は暗くしていない状態）。
+        private var dimFactor: Double = 1
+        // 暗くする前の対応表。暗くしている間だけ保持し、元に戻すときに使う。
+        private var originalGamma: GammaTable?
 
         init(queueLabel: String) {
             queue = DispatchSerialQueue(label: queueLabel, qos: .userInitiated)
@@ -168,11 +180,13 @@ actor DisplayHardware {
             probe: ExternalProbe,
             av: AVServiceAPI
         ) -> DisplaySnapshot? {
+            let curve = BrightnessCurve.forExternal(named: probe.edid.name)
             let maximum: UInt16
             let level: Double
             if let reading = readBrightness(service: probe.service, av: av) {
                 maximum = reading.maximum
-                level = Double(reading.current) / Double(reading.maximum)
+                level = curve.level(
+                    hardware: Double(reading.current) / Double(reading.maximum), dim: dimFactor)
             } else if let cached = lastBrightness,
                       case .external(let previousID, let previousAttributes, let previousChannel)? = target,
                       previousID == entry.displayID,
@@ -191,9 +205,12 @@ actor DisplayHardware {
                 registryID: probe.registryID,
                 service: probe.service,
                 edid: probe.edid,
-                maximum: maximum)
+                maximum: maximum,
+                curve: curve)
             target = .external(displayID: entry.displayID, attributes: entry.attributes, channel: channel)
             lastBrightness = level
+            // 画面構成の変更でmacOSが対応表を戻すことがあるため、暗くしている間は掛け直す。
+            if dimFactor < 1 { applyDim(dimFactor, to: entry.displayID) }
             return DisplaySnapshot(
                 id: entry.displayID, identity: identity, name: probe.edid.name ?? "External Display",
                 isBuiltIn: false, isMain: entry.isMain,
@@ -201,9 +218,41 @@ actor DisplayHardware {
         }
 
         // 制御先と直前値を破棄する。再接続直後の間隔保護のためlastTransactionは保持する。
+        // 暗くしていた表示は、同じ画面がまだ接続されていれば元に戻す。
         func clearTarget() {
+            if let target, dimFactor < 1 { applyDim(1, to: target.displayID) }
             target = nil
             lastBrightness = nil
+        }
+
+        // 外部画面の表示の対応表に倍率を掛けて暗くする。倍率1なら暗くする前の対応表へ戻す。
+        private func applyDim(_ factor: Double, to displayID: CGDirectDisplayID) {
+            if factor >= 1 {
+                if let original = originalGamma {
+                    CGSetDisplayTransferByTable(
+                        displayID, UInt32(original.red.count), original.red, original.green, original.blue)
+                }
+                originalGamma = nil
+                dimFactor = 1
+                return
+            }
+            if originalGamma == nil {
+                let capacity = CGDisplayGammaTableCapacity(displayID)
+                var red = [CGGammaValue](repeating: 0, count: Int(capacity))
+                var green = red, blue = red
+                var count: UInt32 = 0
+                guard CGGetDisplayTransferByTable(displayID, capacity, &red, &green, &blue, &count) == .success,
+                      count > 0 else { return }
+                originalGamma = GammaTable(
+                    red: Array(red[0..<Int(count)]), green: Array(green[0..<Int(count)]),
+                    blue: Array(blue[0..<Int(count)]))
+            }
+            guard let original = originalGamma else { return }
+            let scale = CGGammaValue(factor)
+            CGSetDisplayTransferByTable(
+                displayID, UInt32(original.red.count),
+                original.red.map { $0 * scale }, original.green.map { $0 * scale }, original.blue.map { $0 * scale })
+            dimFactor = factor
         }
 
         // 次のDDC書き込みまで必要な残り待ち時間（ナノ秒）を返す。外部画面以外は待機不要。
@@ -264,9 +313,13 @@ actor DisplayHardware {
                     throw DisplayHardwareError.stale
                 }
                 guard channel.maximum > 0 else { throw DisplayHardwareError.stale }
-                let value = UInt16((clamped * Double(channel.maximum)).rounded())
+                // 共通の目盛りの値を、DDCの輝度と表示の倍率に分ける。
+                let output = channel.curve.output(for: clamped)
+                let value = UInt16((output.hardware * Double(channel.maximum)).rounded())
                 try writeVCP(DDC.brightnessCode, value: value, channel: channel, api: av)
-                lastBrightness = Double(value) / Double(channel.maximum)
+                applyDim(output.dim, to: displayID)
+                lastBrightness = channel.curve.level(
+                    hardware: Double(value) / Double(channel.maximum), dim: dimFactor)
             }
         }
 
@@ -714,6 +767,40 @@ enum DDC {
 }
 
 // MARK: - EDID
+
+// 外部画面の値を、内蔵画面の値を基準にした共通の目盛りへ対応づける。
+// 内蔵画面は消灯から最大まで見た目が等間隔に変わるので、その値を共通の目盛りとして全画面で使う。
+struct BrightnessCurve: Equatable, Sendable {
+    // 画面の輝度を0にしたときと同じ見た目になる共通の値。これより下は表示を暗くして補う。
+    let floor: Double
+    // 画面の輝度を最大にしたときと同じ見た目になる共通の値。これより上は最大のまま。
+    let ceiling: Double
+
+    // 実測していない画面は、画面の値をそのまま共通の値として扱う。
+    static let unmeasured = BrightnessCurve(floor: 0, ceiling: 1)
+
+    // モニター名ごとの実測値。2026-12-05に、白い画面を内蔵画面と並べて目で合わせた。
+    static func forExternal(named name: String?) -> BrightnessCurve {
+        switch name {
+        case "DELL S2725QC": return BrightnessCurve(floor: 0.312, ceiling: 0.938)
+        default: return .unmeasured
+        }
+    }
+
+    // 共通の値を、画面の輝度（0...1）と表示の明るさの倍率（0...1）に分ける。
+    // 倍率は対応表の出力値に掛けるため、見た目の明るさにほぼ比例して変わる。
+    func output(for level: Double) -> (hardware: Double, dim: Double) {
+        if level >= ceiling { return (1, 1) }
+        if level >= floor { return ((level - floor) / (ceiling - floor), 1) }
+        return (0, level / floor)
+    }
+
+    // 画面の輝度と表示の倍率から、共通の値を求める。outputの逆。
+    func level(hardware: Double, dim: Double) -> Double {
+        if hardware <= 0, dim < 1 { return floor * dim }
+        return floor + hardware * (ceiling - floor)
+    }
+}
 
 struct EDIDInfo: Equatable, Sendable {
     let manufacturerID: String
